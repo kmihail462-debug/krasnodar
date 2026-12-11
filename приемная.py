@@ -2,7 +2,7 @@ import asyncio
 import logging
 import sqlite3
 from datetime import datetime
-
+import os
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart
@@ -18,7 +18,7 @@ from aiogram.types import (
 )
 
 # ================= НАСТРОЙКИ =================
-BOT_TOKEN = "9153724204:AAFQwOaxP8Ah4M_rVo3TOsM5qY0mwgU3z7I"
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_USERNAMES = ["kubanec_kub1", "karlenkamalyan"]  # строго в нижнем регистре без @
 DB_NAME = "appeals.db"
 
