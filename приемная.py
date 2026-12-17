@@ -1,8 +1,9 @@
 import asyncio
 import logging
+import os
 import sqlite3
 from datetime import datetime
-import os
+
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart
@@ -18,9 +19,13 @@ from aiogram.types import (
 )
 
 # ================= НАСТРОЙКИ =================
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
+
 ADMIN_USERNAMES = ["kubanec_kub1", "karlenkamalyan"]  # строго в нижнем регистре без @
 DB_NAME = "appeals.db"
+SERVER_REMINDER_TEXT = "⚠️ Напоминание: завтра истекает оплата сервера."
 
 CATEGORIES = [
     "🗑 Мусор и уборка",
@@ -55,6 +60,7 @@ def init_db():
                 user_id INTEGER,
                 username TEXT,
                 full_name TEXT,
+                applicant_fio TEXT,
                 category TEXT,
                 description TEXT,
                 address TEXT,
@@ -63,6 +69,12 @@ def init_db():
                 created_at TEXT
             )
         """)
+        # Безопасное добавление колонки applicant_fio, если БД была создана ранее
+        cur.execute("PRAGMA table_info(appeals)")
+        columns = [row[1] for row in cur.fetchall()]
+        if "applicant_fio" not in columns:
+            cur.execute("ALTER TABLE appeals ADD COLUMN applicant_fio TEXT")
+
         cur.execute("""
             CREATE TABLE IF NOT EXISTS admin_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -95,16 +107,31 @@ def get_admin_ids() -> list[int]:
         return [row[0] for row in cur.fetchall()]
 
 
-def create_appeal(user_id, username, full_name, category, description, address, photo_id) -> int:
+def create_appeal(
+    user_id, username, full_name, applicant_fio, category, description, address, photo_id
+) -> int:
     now = datetime.now().strftime("%d.%m.%Y %H:%M")
     with sqlite3.connect(DB_NAME) as conn:
         cur = conn.cursor()
         cur.execute(
             """
-            INSERT INTO appeals (user_id, username, full_name, category, description, address, photo_id, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, '🆕 Новое', ?)
+            INSERT INTO appeals (
+                user_id, username, full_name, applicant_fio,
+                category, description, address, photo_id, status, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '🆕 Новое', ?)
             """,
-            (user_id, username, full_name, category, description, address, photo_id, now),
+            (
+                user_id,
+                username,
+                full_name,
+                applicant_fio,
+                category,
+                description,
+                address,
+                photo_id,
+                now,
+            ),
         )
         conn.commit()
         return cur.lastrowid
@@ -157,6 +184,7 @@ def get_admin_msgs(appeal_id: int):
 
 # ================= СОСТОЯНИЯ (FSM) =================
 class AppealForm(StatesGroup):
+    fio = State()
     category = State()
     description = State()
     address = State()
@@ -176,6 +204,12 @@ def main_menu_kb() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="📋 Мои обращения"), KeyboardButton(text="ℹ️ Помощь")],
         ],
         resize_keyboard=True,
+    )
+
+
+def cancel_only_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_appeal")]]
     )
 
 
@@ -226,9 +260,11 @@ def admin_appeal_kb(appeal_id: int) -> InlineKeyboardMarkup:
 
 def format_admin_text(appeal) -> str:
     uname_part = f" (@{appeal['username']})" if appeal["username"] else ""
+    fio_text = appeal["applicant_fio"] or appeal["full_name"]
     return (
         f"⚡️ <b>НОВОЕ ОБРАЩЕНИЕ #{appeal['id']}</b>\n\n"
-        f"👤 <b>Заявитель:</b> {appeal['full_name']}{uname_part}\n"
+        f"👤 <b>ФИО заявителя:</b> {fio_text}\n"
+        f"📱 <b>Профиль Telegram:</b> {appeal['full_name']}{uname_part}\n"
         f"🆔 <b>User ID:</b> <code>{appeal['user_id']}</code>\n"
         f"🏷 <b>Категория:</b> {appeal['category']}\n"
         f"📍 <b>Адрес:</b> {appeal['address']}\n"
@@ -245,7 +281,11 @@ async def cmd_start(message: Message, state: FSMContext):
     save_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
     is_admin = (message.from_user.username or "").lower() in ADMIN_USERNAMES
-    admin_note = "\n\n🔑 <i>Вы авторизованы как администратор и будете получать новые обращения.</i>" if is_admin else ""
+    admin_note = (
+        "\n\n🔑 <i>Вы авторизованы как администратор и будете получать новые обращения.</i>"
+        if is_admin
+        else ""
+    )
 
     await message.answer(
         "Вы в онлайн-приёмной партии «Новые люди» в Краснодарском крае.\n\n"
@@ -265,11 +305,12 @@ async def cmd_help(message: Message):
     text = (
         "<b>Как подать обращение?</b>\n\n"
         "1. Нажмите «📩 Оставить обращение».\n"
-        "2. Выберите категорию проблемы.\n"
-        "3. Опишите ситуацию подробнее.\n"
-        "4. Укажите точный адрес или ориентир.\n"
-        "5. Прикрепите фото (по желанию).\n"
-        "6. Проверьте данные и подтвердите отправку.\n\n"
+        "2. Укажите ваши фамилию, имя и отчество.\n"
+        "3. Выберите категорию проблемы.\n"
+        "4. Опишите ситуацию подробнее.\n"
+        "5. Укажите точный адрес или ориентир.\n"
+        "6. Прикрепите фото (по желанию).\n"
+        "7. Проверьте данные и подтвердите отправку.\n\n"
         "Каждому обращению присваивается уникальный номер, а о статусе рассмотрения вам придет уведомление в этот чат."
     )
     await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=main_menu_kb())
@@ -298,8 +339,31 @@ async def my_appeals(message: Message):
 async def start_appeal(message: Message, state: FSMContext):
     save_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
     await state.clear()
+    await state.set_state(AppealForm.fio)
+    await message.answer(
+        "Уважаемый заявитель, пожалуйста, укажите ваши <b>фамилию, имя и отчество (ФИО)</b> для регистрации обращения:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=cancel_only_kb(),
+    )
+
+
+@router.message(AppealForm.fio)
+async def process_fio(message: Message, state: FSMContext):
+    fio = (message.text or "").strip()
+    if len(fio) < 4 or len(fio.split()) < 2:
+        await message.answer(
+            "Пожалуйста, укажите корректные фамилию, имя и отчество (например: <i>Иванов Иван Иванович</i>).",
+            parse_mode=ParseMode.HTML,
+            reply_markup=cancel_only_kb(),
+        )
+        return
+
+    await state.update_data(applicant_fio=fio)
     await state.set_state(AppealForm.category)
-    await message.answer("Выберите категорию вашей проблемы из списка:", reply_markup=categories_kb())
+    await message.answer(
+        "Благодарим за предоставленные сведения. Выберите категорию вашей проблемы из списка:",
+        reply_markup=categories_kb(),
+    )
 
 
 @router.callback_query(F.data == "cancel_appeal")
@@ -367,6 +431,7 @@ async def show_preview(target_msg: Message, state: FSMContext, edit: bool = Fals
     photo_status = "Есть ✅" if data.get("photo_id") else "Нет ❌"
     text = (
         "📋 <b>Проверьте данные вашего обращения:</b>\n\n"
+        f"👤 <b>ФИО:</b> {data['applicant_fio']}\n"
         f"🏷 <b>Категория:</b> {data['category']}\n"
         f"📍 <b>Адрес:</b> {data['address']}\n"
         f"📸 <b>Фотография:</b> {photo_status}\n"
@@ -408,6 +473,7 @@ async def confirm_send(callback: CallbackQuery, state: FSMContext):
         user_id=user.id,
         username=user.username or "",
         full_name=user.full_name,
+        applicant_fio=data["applicant_fio"],
         category=data["category"],
         description=data["description"],
         address=data["address"],
@@ -570,9 +636,26 @@ async def send_reply_to_user(message: Message, state: FSMContext):
     await state.clear()
 
 
+# ================= ЕЖЕМЕСЯЧНОЕ НАПОМИНАНИЕ АДМИНАМ =================
+async def server_payment_reminder():
+    last_sent_key = None
+    while True:
+        now = datetime.now()
+        run_key = now.strftime("%Y-%m-%d %H:%M")
+        if now.day == 12 and now.hour == 12 and now.minute == 0 and last_sent_key != run_key:
+            last_sent_key = run_key
+            for adm_id in get_admin_ids():
+                try:
+                    await bot.send_message(chat_id=adm_id, text=SERVER_REMINDER_TEXT)
+                except Exception as e:
+                    logging.error(f"Не удалось отправить напоминание об оплате сервера админу {adm_id}: {e}")
+        await asyncio.sleep(20)
+
+
 # ================= ЗАПУСК =================
 async def main():
     init_db()
+    asyncio.create_task(server_payment_reminder())
     await dp.start_polling(bot)
 
 
